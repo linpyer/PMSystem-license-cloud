@@ -1,7 +1,7 @@
 {
   "Product": "iVRec",
   "RequiredCloudBranch": "v1.4",
-  "ServerHost": "pmsystem-prod",
+  "ServerHost": "ivrec",
   "ServerAddress": "47.98.206.68",
   "SshUser": "root",
   "ApiBaseUrl": "https://license.aixcc.top/api/v1",

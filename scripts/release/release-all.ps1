@@ -367,7 +367,7 @@ function Invoke-ClientPackageStages {
         $script:stage="客户端最终下载验证：$($item.Lane)"
         $final=Test-DDRECRemoteClientTarget -Context $context -Target $item.Target -Metadata $item.Metadata
         if(-not $final.Exists){throw '客户端最终不可变文件在安装后不存在。'}
-        $probe=Test-DDRECDownloadUrl -Url $item.Target.Url -ExpectedLength $item.Metadata.FileSize -TimeoutSeconds ([int]$config.HttpTimeoutSeconds)
+        $probe=Test-DDRECDownloadUrl -Url $item.Target.Url -ExpectedLength $item.Metadata.FileSize -TimeoutSeconds ([Math]::Max(60,[int]$config.HttpTimeoutSeconds))
         Write-DDRECLog -Context $context -Message "$($item.Lane) 下载验证 PASS：HTTP=$($probe.StatusCode) Range=$($probe.RangeStatusCode) Size=$($probe.ContentLength) SHA=$($final.SHA256)"
         $item.Signed=Invoke-DDRECManifestSigning -Context $context -Metadata $item.Metadata
         $stateItem.Verified=$true
@@ -523,6 +523,7 @@ try {
     if($dryRun){$Mode=Select-DryRunScope}
     $plan=Get-DDRECModePlan -Mode $Mode
 
+    Write-DDRECLog -Context $context -Message "Client Branch=$($clientState.Branch) HEAD=$($clientState.Head) GitDirty=$((-not $clientState.Clean).ToString().ToLowerInvariant()) Version=$clientVersion；客户端允许未提交、未推送修改。"
     $stage='Preflight / Git 安全检查'
     if($plan.Lanes.Count -gt 0){Assert-DDRECClientReleaseState -State $clientState -ClientVersion $clientVersion|Out-Null}
     if($plan.Cloud){Assert-DDRECGitReleaseState -State $cloudState -RequiredBranch $config.RequiredCloudBranch|Out-Null}
@@ -660,6 +661,11 @@ try {
     exit $exitCodes.Success
 }
 catch {
+    if($stage -eq '读取生产状态'){
+        Write-Host 'Production API: UNKNOWN'
+        Write-Host 'Production Release: UNKNOWN'
+        Write-Host '未能获取生产状态；不能据此判断云服务已停止或部署失败。' -ForegroundColor Yellow
+    }
     if($null -ne $sessionState){
         try{Save-ReleaseSession -State $sessionState -CompletedStage "Failed:$stage"}catch{}
     }

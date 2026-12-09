@@ -20,6 +20,7 @@ function New-Metadata {
         Product='iVRec';DisplayName='iVRec';MainExe='iVRec.exe';UpdaterExe='iVRec-Updater.exe'
         Version=$Version;BuildNumber=$Build;GitCommit=$Commit;Edition=$Edition
         Environment=$Environment;UpdaterVersion='1.2.0'
+        BuildPurpose='formal';GitDirty='false';SourceState="HEAD:$Commit";DirtyDiffHash='NONE';Branch='v1.4.1'
     }
 }
 
@@ -44,6 +45,7 @@ function New-InstallerFixture {
     $values = [ordered]@{
         Product='iVRec';DisplayName='iVRec';MainExe='iVRec.exe';UpdaterExe='iVRec-Updater.exe'
         Version=$version;BuildNumber='85';GitCommit=$Commit;Edition=$Edition;LicenseEnvironment=$Environment
+        BuildPurpose='formal';GitDirty='false';SourceState="HEAD:$Commit";DirtyDiffHash='NONE';Branch='v1.4.1'
         UpdaterVersion='1.2.0';Installer=$fileName;SizeBytes=[string]$size;SHA256=$hash
     }
     $manifestField = if ($MissingField -eq 'Environment') {'LicenseEnvironment'} else {$MissingField}
@@ -151,45 +153,52 @@ Describe 'DDREC production release safety failures' {
     }
 }
 
-Describe 'DDREC client release branch and version mapping' {
-    It 'accepts historical v1.3 with 1.3.0' {
-        Assert-DDRECClientReleaseState -State (New-GitState -Branch 'v1.3') -ClientVersion '1.3.0' | Should Be $true
-    }
-    It 'accepts v1.3.1 with 1.3.1' {
-        Assert-DDRECClientReleaseState -State (New-GitState -Branch 'v1.3.1') -ClientVersion '1.3.1' | Should Be $true
-    }
-    It 'accepts v1.4 with 1.4.0' {
-        Assert-DDRECClientReleaseState -State (New-GitState -Branch 'v1.4') -ClientVersion '1.4.0' | Should Be $true
-    }
-    It 'rejects v1.3 with 1.3.1' {
-        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState -Branch 'v1.3') -ClientVersion '1.3.1' }
-    }
-    It 'rejects v1.3.1 with 1.3.0' {
-        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState -Branch 'v1.3.1') -ClientVersion '1.3.0' }
-    }
-    It 'rejects v1.4 with 1.3.1' {
-        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState -Branch 'v1.4') -ClientVersion '1.3.1' }
-    }
-    It 'rejects an unknown release branch' {
-        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState -Branch 'feature/release') -ClientVersion '1.3.1' }
-    }
-    It 'rejects a detached HEAD' {
-        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState -Branch '') -ClientVersion '1.3.1' }
-    }
-    It 'rejects a dirty v1.3.1 worktree' {
-        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState -Branch 'v1.3.1' -Clean $false) -ClientVersion '1.3.1' }
-    }
-    It 'rejects metadata version that differs from the mapped client version' {
-        Assert-Throws {
-            Assert-DDRECInstallerPolicy -Metadata (New-Metadata -Version '1.3.0') -Lane standard -ExpectedCommit ('a'*40) -ExpectedVersion '1.3.1'
+Describe 'DDREC client release arbitrary branches' {
+    foreach ($branchName in @('main','master','develop','dev','v1.4.1','release/test','feature/test','hotfix/test','custom/team')) {
+        It "accepts $branchName with actual client version" {
+            Assert-DDRECClientReleaseState -State (New-GitState -Branch $branchName) -ClientVersion '1.4.1' | Should Be $true
         }
     }
-    It 'does not use wildcard or prefix matching for release branches' {
-        $definition=(Get-Command Get-DDRECExpectedClientVersion).Definition
-        $definition|Should Not Match 'StartsWith'
-        $definition|Should Not Match '-like'
-        $definition|Should Not Match 'v1\.3\\\*'
-        $definition|Should Not Match 'v1\.\*'
+    It 'rejects detached HEAD' {
+        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState -Branch '') -ClientVersion '1.4.1' }
+        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState -Branch 'HEAD') -ClientVersion '1.4.1' }
+    }
+    It 'retains version format validation' {
+        Assert-Throws { Assert-DDRECClientReleaseState -State (New-GitState) -ClientVersion 'invalid' }
+    }
+    It 'allows dirty and unpushed client state without mutating metadata' {
+        Assert-DDRECClientReleaseState -State (New-GitState -Clean $false) -ClientVersion '1.4.1' | Should Be $true
+        Assert-DDRECClientReleaseState -State (New-GitState -Origin ('b'*40)) -ClientVersion '1.4.1' | Should Be $true
+    }
+    It 'runs actual entry Git preflight for every client mode and preserves cloud safety' {
+        $entry=Get-Content (Join-Path $PSScriptRoot '../../scripts/release/release-all.ps1') -Raw
+        $tokens=$null;$errors=$null
+        $ast=[Management.Automation.Language.Parser]::ParseInput($entry,[ref]$tokens,[ref]$errors)
+        $errors.Count | Should Be 0
+        $guards=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.IfStatementAst] -and ($node.Extent.Text -match '^if\(\$plan\.(Lanes.Count|Cloud)' -and $node.Extent.Text -match 'Assert-DDREC(ClientReleaseState|GitReleaseState) -State')},$true))
+        $guards.Count | Should Be 2
+        $preflight=[scriptblock]::Create(($guards | ForEach-Object {$_.Extent.Text}) -join "`n")
+        $config=[pscustomobject]@{RequiredCloudBranch='v1.4'}
+        $clientVersion='1.4.1'
+        foreach($modeName in @('Standard','LicenseProduction','BothClients','CloudStandard','CloudBoth')) {
+            $plan=Get-DDRECModePlan $modeName
+            foreach($name in @('main','v1.4.1','feature/test')) {
+                $clientState=New-GitState -Branch $name -Clean $false -Origin ('b'*40)
+                $cloudState=New-GitState -Branch 'v1.4'
+                & $preflight
+                $clientState.Branch | Should Be $name
+                $clientState.Head | Should Be ('a'*40)
+                $clientState.Clean | Should Be $false
+                if($plan.Cloud) {
+                    $cloudState=New-GitState -Branch 'feature/cloud'
+                    Assert-Throws { & $preflight }
+                    $cloudState=New-GitState -Branch 'v1.4' -Clean $false
+                    Assert-Throws { & $preflight }
+                    $cloudState=New-GitState -Branch 'v1.4' -Origin ('b'*40)
+                    Assert-Throws { & $preflight }
+                }
+            }
+        }
     }
 }
 
@@ -315,10 +324,10 @@ Describe 'DDREC PackageMetadata parsing and release modes' {
         ($plan.Lanes -join ',') | Should Be 'standard,license-production'
     }
 
-    It '53 keeps stale GitCommit protection at exit code 70' {
-        $installer = New-InstallerFixture -Root (Join-Path $TestDrive 'stale') -Commit ('b'*40)
-        $message = try { Get-DDRECInstallerMetadata -InstallerPath $installer -Lane standard -ExpectedCommit ('a'*40) -ExpectedVersion (Get-InstallerFixtureVersion $installer) | Out-Null; '<no error>' } catch { $_.Exception.Message }
-        $message | Should Match 'GitCommit 与当前 client HEAD 不一致'
+    It '53 retains original artifact commit independently of current HEAD' {
+        $installer = New-InstallerFixture -Root (Join-Path $TestDrive 'different-head') -Commit ('b'*40)
+        $metadata=Get-DDRECInstallerMetadata -InstallerPath $installer -Lane standard -ExpectedCommit ('a'*40) -ExpectedVersion (Get-InstallerFixtureVersion $installer)
+        $metadata.GitCommit | Should Be ('b'*40)
         Get-DDRECFailureExitCode -Stage '客户端安装包识别与真实性校验' | Should Be 70
     }
 
@@ -554,5 +563,46 @@ exit 0
         $text=Get-Content -LiteralPath $script:releaseScript -Raw
         $show=[regex]::Match($text,'(?s)function Show-DDRECReleaseMenu.*?(?=function Read-ReleaseMenuMode)').Value
         1..10|ForEach-Object{$show|Should Not Match 'ssh|http|Get-DDRECRemoteState'}
+    }
+}
+
+Describe 'Client dirty formal artifact safety' {
+    It 'accepts formal dirty build provenance for both editions' {
+        foreach($lane in @('standard','license-production')) {
+            $edition=if($lane -eq 'standard'){'standard'}else{'license'}
+            $environment=if($lane -eq 'standard'){'none'}else{'production'}
+            $installer=New-InstallerFixture -Root (Join-Path $TestDrive $lane) -Edition $edition -Environment $environment
+            $manifest=Join-Path (Split-Path $installer) 'RELEASE-MANIFEST.txt'
+            $text=[IO.File]::ReadAllText($manifest).Replace('GitDirty=false','GitDirty=true').Replace('DirtyDiffHash=NONE',('DirtyDiffHash='+('A'*64))).Replace(('SourceState=HEAD:'+('a'*40)),('SourceState=HEAD+'+('A'*12)))
+            [IO.File]::WriteAllText($manifest,$text)
+            $metadata=Get-DDRECInstallerMetadata $installer $lane ('b'*40) (Get-InstallerFixtureVersion $installer)
+            $metadata.GitDirty | Should Be 'true'
+            $metadata.BuildPurpose | Should Be 'formal'
+            $metadata.GitCommit | Should Be ('a'*40)
+        }
+    }
+    It 'rejects test builds even with matching installer SHA256' {
+        $installer=New-InstallerFixture -Root (Join-Path $TestDrive 'test-package')
+        $manifest=Join-Path (Split-Path $installer) 'RELEASE-MANIFEST.txt'
+        [IO.File]::WriteAllText($manifest,([IO.File]::ReadAllText($manifest).Replace('BuildPurpose=formal','BuildPurpose=local-test')))
+        Assert-Throws {Get-DDRECInstallerMetadata $installer standard ('a'*40) (Get-InstallerFixtureVersion $installer)}
+    }
+    foreach($field in @('BuildPurpose','GitDirty','SourceState','DirtyDiffHash','Branch')) {
+        It "rejects missing formal provenance $field" {
+            $installer=New-InstallerFixture -Root (Join-Path $TestDrive ('missing-'+$field)) -MissingField $field
+            Assert-Throws {Get-DDRECInstallerMetadata $installer standard ('a'*40) (Get-InstallerFixtureVersion $installer)}
+        }
+    }
+    It 'rejects tampered installer contents' {
+        $installer=New-InstallerFixture -Root (Join-Path $TestDrive 'tamper')
+        $version=Get-InstallerFixtureVersion $installer
+        [IO.File]::AppendAllText($installer,'tampered')
+        $message=try{Get-DDRECInstallerMetadata $installer standard ('a'*40) $version;''}catch{$_.Exception.Message}
+        $message | Should Match 'SHA256'
+    }
+    It 'rejects inconsistent dirty source records' {
+        $metadata=New-Metadata
+        $metadata.GitDirty='true'
+        Assert-Throws {Assert-DDRECInstallerPolicy $metadata standard ('a'*40) '1.4.0'}
     }
 }

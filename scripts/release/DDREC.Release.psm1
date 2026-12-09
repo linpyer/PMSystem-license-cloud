@@ -6,11 +6,6 @@ $script:ExitCodes = [ordered]@{
     Migration = 50; Health = 60; ClientValidation = 70; PublishApi = 80
     Cancelled = 90
 }
-$script:ClientReleaseVersions = [ordered]@{
-    'v1.3' = '1.3.0'
-    'v1.3.1' = '1.3.1'
-    'v1.4' = '1.4.0'
-}
 $script:CurrentProduct = 'iVRec'
 $script:LegacyProduct = 'DDREC'
 
@@ -308,7 +303,13 @@ function Invoke-DDRECConsoleTask {
     & $PwshPath @Arguments | ForEach-Object {
         $line=[string]$_
         if($null -ne $MenuCache){
-            if($line -match '^current=(.*)$'){
+            if($line -match '^Production API:\s*UNKNOWN$'){
+                $MenuCache.ProductionApi='UNKNOWN'
+                $MenuCache.LastProductionCheck=$null
+            }elseif($line -match '^Production Release:\s*UNKNOWN$'){
+                $MenuCache.ProductionRelease='UNKNOWN'
+                $MenuCache.LastProductionCheck=$null
+            }elseif($line -match '^current=(.*)$'){
                 $MenuCache.ProductionRelease=$matches[1]
                 $MenuCache.LastProductionCheck=[DateTimeOffset]::Now
             }elseif($line -match '^\s*CurrentRelease\s*:\s*(.+)$'){
@@ -374,16 +375,22 @@ echo
             Invoke-DDRECNative ssh @('-o','BatchMode=yes','-o','ConnectTimeout=2',[string]$Context.Config.ServerHost,$command) -AllowFailure -NoLogOutput -Context $Context
         }
         if([int]$result.ExitCode -ne 0){throw "overview exit $($result.ExitCode)"}
-        $current='unknown';$api='unknown'
+        $current='UNKNOWN';$api='UNKNOWN'
         foreach($line in ([string]$result.Output -split "`r?`n")){
-            if($line -match '^current=(.*)$'){$current=$matches[1]}
+            if($line -match '^Production API:\s*UNKNOWN$'){
+                $MenuCache.ProductionApi='UNKNOWN'
+                $MenuCache.LastProductionCheck=$null
+            }elseif($line -match '^Production Release:\s*UNKNOWN$'){
+                $MenuCache.ProductionRelease='UNKNOWN'
+                $MenuCache.LastProductionCheck=$null
+            }elseif($line -match '^current=(.*)$'){$current=$matches[1]}
             elseif($line -match '^healthJson=(\{.*\})$'){
                 try{$api=[string](($matches[1]|ConvertFrom-Json).status)}catch{}
             }
         }
         return [pscustomobject]@{Api=$api;Release=$current;CheckedAt=[DateTimeOffset]::Now}
     }catch{
-        return [pscustomobject]@{Api='unknown';Release='unknown';CheckedAt=$null}
+        return [pscustomobject]@{Api='UNKNOWN';Release='UNKNOWN';CheckedAt=$null}
     }
 }
 
@@ -395,24 +402,19 @@ function Assert-DDRECGitReleaseState {
     return $true
 }
 
-function Get-DDRECExpectedClientVersion {
-    param([Parameter(Mandatory)][AllowEmptyString()][string]$Branch)
-    if (-not $script:ClientReleaseVersions.Contains($Branch)) {
-        throw "客户端发布分支不受支持：$Branch"
-    }
-    return [string]$script:ClientReleaseVersions[$Branch]
-}
-
 function Assert-DDRECClientReleaseState {
     param(
         [Parameter(Mandatory)]$State,
         [Parameter(Mandatory)][string]$ClientVersion
     )
-    $expectedVersion = Get-DDRECExpectedClientVersion -Branch ([string]$State.Branch)
-    if ($ClientVersion -cne $expectedVersion) {
-        throw "客户端分支与版本不一致：$($State.Branch) 需要 $expectedVersion，实际 $ClientVersion"
+    if ([string]::IsNullOrWhiteSpace([string]$State.Branch) -or $State.Branch -eq 'HEAD') {
+        throw '客户端发布需要有效的 Git 分支，不能使用 Detached HEAD。'
     }
-    Assert-DDRECGitReleaseState -State $State -RequiredBranch ([string]$State.Branch) | Out-Null
+    if ($ClientVersion -notmatch '^\d+\.\d+\.\d+$') {
+        throw '客户端版本必须为三段式版本号。'
+    }
+    if ([string]$State.Head -notmatch '^[0-9a-fA-F]{40}$') { throw '客户端 Git HEAD 无效。' }
+    # Client Git state is provenance only; cloud deployments retain the strict guard.
     return $true
 }
 
@@ -564,6 +566,11 @@ function Assert-DDRECInstallerPolicy {
         [Parameter(Mandatory)][string]$ExpectedVersion
     )
     Assert-DDRECPackageMetadata -Metadata $Metadata | Out-Null
+    foreach ($field in @('BuildPurpose','GitDirty','SourceState','DirtyDiffHash','Branch')) {
+        if ($null -eq $Metadata.PSObject.Properties[$field] -or [string]::IsNullOrWhiteSpace([string]$Metadata.$field)) {
+            throw "安装包元数据无效：缺少正式构建记录 $field"
+        }
+    }
     if ($Metadata.Product -cne $script:CurrentProduct -or $Metadata.DisplayName -cne 'iVRec') { throw '安装包 Product/DisplayName 必须为 iVRec。' }
     if ($Metadata.MainExe -cne 'iVRec.exe' -or $Metadata.UpdaterExe -cne 'iVRec-Updater.exe') { throw '安装包 MainExe/UpdaterExe 不符合 iVRec 包身份。' }
     $expectedEdition = if ($Lane -eq 'standard') {'standard'} else {'license'}
@@ -574,7 +581,17 @@ function Assert-DDRECInstallerPolicy {
     }
     if ($Metadata.Edition -cne $expectedEdition) { throw "安装包 Edition 错误：$($Metadata.Edition)" }
     if ($Metadata.Environment -cne $expectedEnvironment) { throw "安装包 Environment 错误：$($Metadata.Environment)" }
-    if ($Metadata.GitCommit -cne $ExpectedCommit) { throw "安装包 GitCommit 与当前 client HEAD 不一致：$($Metadata.GitCommit) != $ExpectedCommit" }
+    if ($Metadata.GitCommit -notmatch '^[0-9a-fA-F]{40}$') { throw '安装包 GitCommit 无效。' }
+    if ($Metadata.BuildPurpose -cne 'formal') { throw '安装包必须来自 formal 构建，不能发布测试版。' }
+    if ($Metadata.GitDirty -cnotin @('true','false')) { throw '安装包 GitDirty 必须真实记录为 true 或 false。' }
+    if ($Metadata.GitDirty -ceq 'true') {
+        if ($Metadata.DirtyDiffHash -cnotmatch '^[0-9A-F]{64}$' -or
+            $Metadata.SourceState -cne ('HEAD+' + $Metadata.DirtyDiffHash.Substring(0,12))) {
+            throw '安装包未提交源码摘要与 SourceState 不一致。'
+        }
+    } elseif ($Metadata.DirtyDiffHash -cne 'NONE' -or $Metadata.SourceState -cne "HEAD:$($Metadata.GitCommit)") {
+        throw '安装包干净源码构建记录不一致。'
+    }
     if ($Metadata.Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Version 必须为三段式版本号。' }
     if ($Metadata.Version -cne $ExpectedVersion) { throw "安装包 Version 与客户端分支映射不一致：$($Metadata.Version) != $ExpectedVersion" }
     if ([int64]$Metadata.BuildNumber -lt 1) { throw 'BuildNumber 必须大于 0。' }
@@ -586,7 +603,7 @@ function Show-DDRECPackageMetadata {
     param([Parameter(Mandatory)]$Metadata,[scriptblock]$OutputWriter)
     Assert-DDRECPackageMetadata -Metadata $Metadata | Out-Null
     if($null -eq $OutputWriter){$OutputWriter={param($Line) Write-Host $Line}}
-    foreach($field in @('Product','DisplayName','MainExe','UpdaterExe','FileName','Version','BuildNumber','GitCommit','Edition','Environment','UpdaterVersion','FileSize','SHA256')){
+    foreach($field in @('Product','DisplayName','MainExe','UpdaterExe','FileName','Version','BuildNumber','GitCommit','Edition','Environment','UpdaterVersion','BuildPurpose','GitDirty','SourceState','DirtyDiffHash','Branch','FileSize','SHA256')){
         [void](& $OutputWriter ('{0,-14} : {1}' -f $field,[string]$Metadata.$field))
     }
     Sync-DDRECConsoleOutput
@@ -815,6 +832,7 @@ function Get-DDRECInstallerMetadata {
         Product='Product'; DisplayName='DisplayName'; MainExe='MainExe'; UpdaterExe='UpdaterExe'
         Version='Version'; BuildNumber='BuildNumber'; GitCommit='GitCommit'; Edition='Edition'
         Environment='LicenseEnvironment'; UpdaterVersion='UpdaterVersion'; Installer='Installer'
+        BuildPurpose='BuildPurpose'; GitDirty='GitDirty'; SourceState='SourceState'; DirtyDiffHash='DirtyDiffHash'; Branch='Branch'
         FileSize='SizeBytes'; SHA256='SHA256'
     }
     foreach ($field in $manifestFields.Keys) {
@@ -849,6 +867,8 @@ function Get-DDRECInstallerMetadata {
         Version=[string]$m['Version']; BuildNumber=$buildNumber; GitCommit=([string]$m['GitCommit']).ToLowerInvariant()
         Edition=([string]$m['Edition']).ToLowerInvariant(); Environment=([string]$m['LicenseEnvironment']).ToLowerInvariant()
         UpdaterVersion=[string]$m['UpdaterVersion']
+        BuildPurpose=[string]$m['BuildPurpose']; GitDirty=[string]$m['GitDirty']; SourceState=[string]$m['SourceState']
+        DirtyDiffHash=[string]$m['DirtyDiffHash']; Branch=[string]$m['Branch']
         ManifestPath=$manifestPath; ChecksumsPath=$checksumsPath; PEProductVersion=$peProductVersion
     }
     Assert-DDRECInstallerPolicy -Metadata $metadata -Lane $Lane -ExpectedCommit $ExpectedCommit -ExpectedVersion $ExpectedVersion | Out-Null
@@ -1001,9 +1021,17 @@ function Get-DDRECIdempotencyAction {
 }
 
 function Get-DDRECSshResultKind {
-    param([Parameter(Mandatory)][int]$ExitCode)
+    param([Parameter(Mandatory)][int]$ExitCode,[AllowEmptyString()][string]$Output='')
     if ($ExitCode -eq 0) { return 'Success' }
-    if ($ExitCode -eq 255) { return 'TransportFailure' }
+    if ($ExitCode -eq 255) {
+        if ($Output -match 'Could not resolve hostname|Name or service not known|nodename nor servname|Bad configuration option|Bad owner or permissions|Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|Permission denied|no such identity') {
+            return 'ConfigurationFailure'
+        }
+        if ($Output -match 'Connection (?:timed out|refused|reset|closed)|Operation timed out|No route to host|Network is unreachable|network unreachable|Connection aborted|Broken pipe') {
+            return 'TransportFailure'
+        }
+        return 'SshFailure'
+    }
     return 'RemoteCommandFailure'
 }
 
@@ -1031,8 +1059,20 @@ function Invoke-DDRECSsh {
         } else {
             Invoke-DDRECNative ssh @('-o','BatchMode=yes','-o','ConnectTimeout=10',[string]$Context.Config.ServerHost,$Command) -AllowFailure -Context $Context
         }
-        $kind = Get-DDRECSshResultKind -ExitCode ([int]$result.ExitCode)
+        $kind = Get-DDRECSshResultKind -ExitCode ([int]$result.ExitCode) -Output ([string]$result.Output)
         if ($kind -eq 'Success') { return $result }
+        if ($kind -in @('ConfigurationFailure','SshFailure')) {
+            $message = if ($kind -eq 'ConfigurationFailure') {
+                "SSH主机配置无效：$($Context.Config.ServerHost)`n请检查SSH别名或服务器地址、认证及主机信任配置。"
+            } else {
+                "SSH连接失败：$($Context.Config.ServerHost)；错误未确认为临时网络故障，不重试。"
+            }
+            $error = [InvalidOperationException]::new($message)
+            $error.Data['SshFailureKind']=$kind
+            $error.Data['SshExitCode']=[int]$result.ExitCode
+            if ($AllowFailure) { return $result }
+            throw $error
+        }
         if ($kind -eq 'RemoteCommandFailure') {
             if ($AllowFailure) { return $result }
             throw (New-DDRECRemoteCommandException -ExitCode ([int]$result.ExitCode) -Output ([string]$result.Output))
@@ -1466,14 +1506,71 @@ function Install-DDRECVerifiedClientPackage {
 }
 
 function Test-DDRECDownloadUrl {
-    param([Parameter(Mandatory)][string]$Url,[Parameter(Mandatory)][int64]$ExpectedLength,[int]$TimeoutSeconds=20)
-    $head = Invoke-WebRequest -Uri $Url -Method Head -TimeoutSec $TimeoutSeconds -SkipHttpErrorCheck
-    $range = Invoke-WebRequest -Uri $Url -Headers @{Range='bytes=0-1023'} -TimeoutSec $TimeoutSeconds -SkipHttpErrorCheck
-    $length = [int64]($head.Headers.'Content-Length' | Select-Object -First 1)
-    $accept = [string]($head.Headers.'Accept-Ranges' | Select-Object -First 1)
-    $probe=[pscustomobject]@{StatusCode=[int]$head.StatusCode;RangeStatusCode=[int]$range.StatusCode;ContentLength=$length;AcceptRanges=($accept -match 'bytes');ETag=$head.Headers.ETag;LastModified=$head.Headers.'Last-Modified'}
-    Assert-DDRECDownloadProbe -Probe $probe -ExpectedLength $ExpectedLength | Out-Null
-    return $probe
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][int64]$ExpectedLength,
+        [ValidateRange(1,3600)][int]$TimeoutSeconds=60,
+        [ValidateRange(1,3600)][int]$TransferTimeoutSeconds=60,
+        [ValidateRange(1,3)][int]$Attempts=2,
+        [System.Net.Http.HttpClient]$Client
+    )
+    # Full installer SHA256 is checked on the server before this bounded public probe.
+    $owned=$null -eq $Client
+    if($owned){$Client=[System.Net.Http.HttpClient]::new();$Client.Timeout=[Threading.Timeout]::InfiniteTimeSpan}
+    try {
+        for($attempt=1;$attempt -le $Attempts;$attempt++) {
+            $phase='HEAD_HEADERS';$retry=$false
+            try {
+                $headLength=0;$accept=$false;$etag=$null;$modified=$null
+                foreach($method in @('HEAD','GET')) {
+                    $phase=if($method -eq 'HEAD'){'HEAD_HEADERS'}else{'RANGE_HEADERS'}
+                    $request=[Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($method),$Url)
+                    $response=$null;$cts=[Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSeconds))
+                    try {
+                        $last=[Math]::Min([int64]1023,$ExpectedLength-1)
+                        if($method -eq 'GET'){$request.Headers.Range=[Net.Http.Headers.RangeHeaderValue]::new(0,$last)}
+                        $response=$Client.SendAsync($request,[Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token).GetAwaiter().GetResult()
+                        $status=[int]$response.StatusCode
+                        if($status -in @(408,429,500,502,503,504)){$retry=$true;throw "HTTP_TRANSIENT: $phase HTTP=$status"}
+                        if($method -eq 'HEAD') {
+                            if($status -ne 200){throw "HTTP_STATUS_ERROR: HEAD HTTP=$status"}
+                            $headLength=[int64]$response.Content.Headers.ContentLength
+                            if($headLength -ne $ExpectedLength){throw "FILE_LENGTH_MISMATCH: HEAD $headLength != $ExpectedLength"}
+                            $accept=$response.Headers.AcceptRanges.Contains('bytes')
+                            $etag=[string]$response.Headers.ETag;$modified=$response.Content.Headers.LastModified
+                        } else {
+                            if($status -ne 206){throw "RANGE_NOT_SUPPORTED: HTTP=$status (expected 206)"}
+                            $cr=$response.Content.Headers.ContentRange
+                            if($null -eq $cr -or $cr.Unit -ne 'bytes' -or $cr.From -ne 0 -or $cr.To -ne $last -or $cr.Length -ne $ExpectedLength){throw 'RANGE_INVALID: Content-Range does not match requested bytes and total size'}
+                            $phase='RANGE_BODY'
+                            $cts.CancelAfter([TimeSpan]::FromSeconds($TransferTimeoutSeconds))
+                            $stream=$response.Content.ReadAsStreamAsync($cts.Token).GetAwaiter().GetResult()
+                            try {
+                                $buffer=[byte[]]::new(1025);$count=0
+                                do {
+                                    $read=$stream.ReadAsync($buffer,$count,$buffer.Length-$count,$cts.Token).GetAwaiter().GetResult()
+                                    $count+=$read
+                                    if($count -gt ($last+1)){throw 'FILE_LENGTH_MISMATCH: Range response exceeds requested length'}
+                                } while($read -gt 0)
+                                if($count -ne ($last+1)){throw 'FILE_LENGTH_MISMATCH: incomplete Range response'}
+                            } finally {$stream.Dispose()}
+                        }
+                    } finally {if($null -ne $response){$response.Dispose()};$request.Dispose();$cts.Dispose()}
+                }
+                $probe=[pscustomobject]@{StatusCode=200;RangeStatusCode=206;ContentLength=$headLength;AcceptRanges=$accept;ETag=$etag;LastModified=$modified}
+                Assert-DDRECDownloadProbe -Probe $probe -ExpectedLength $ExpectedLength | Out-Null
+                return $probe
+            } catch {
+                $errorObject=$_.Exception
+                while($null -ne $errorObject.InnerException){$errorObject=$errorObject.InnerException}
+                if($errorObject -is [OperationCanceledException]){$retry=$true;$detail="HTTP_TIMEOUT: phase=$phase"}
+                elseif($errorObject -is [Net.Http.HttpRequestException] -or $errorObject -is [IO.IOException]){$retry=$true;$detail="HTTP_CONNECTION_FAILED: phase=$phase $($errorObject.Message)"}
+                else{$detail=$_.Exception.Message}
+                if(-not $retry -or $attempt -eq $Attempts){throw "$detail; request=$Url; attempt=$attempt/$Attempts"}
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    } finally {if($owned){$Client.Dispose()}}
 }
 
 function ConvertFrom-DDRECSecureInput {
